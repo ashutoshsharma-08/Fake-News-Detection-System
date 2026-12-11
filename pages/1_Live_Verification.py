@@ -11,7 +11,7 @@ st.set_page_config(page_title="Live Verification", page_icon="🌐", layout="cen
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 # Tried in order; the first one that exists for your key is used.
-DEFAULT_MODELS = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"]
+DEFAULT_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest", "gemini-2.0-flash"]
 MAX_CHECKS_PER_SESSION = 10
 
 
@@ -57,7 +57,7 @@ def search_once(query: str, max_results: int = 6) -> list:
         except ImportError:
             from duckduckgo_search import DDGS
         out = []
-        for x in DDGS().text(query, max_results=max_results):
+        for x in DDGS(timeout=8).text(query, max_results=max_results):
             if x.get("href"):
                 out.append({"title": x.get("title") or x["href"], "url": x["href"],
                             "snippet": (x.get("body") or "")[:500]})
@@ -69,7 +69,10 @@ def search_once(query: str, max_results: int = 6) -> list:
 def web_search(claim: str) -> list:
     q = re.sub(r"\s+", " ", claim).strip()[:200]
     results, seen = [], set()
+    t0 = time.time()
     for query in (q, q + " fact check"):
+        if results and (len(results) >= 4 or time.time() - t0 > 15):
+            break  # enough evidence already, or the search is slow: don't wait for more
         for x in search_once(query):
             if x["url"] not in seen:
                 seen.add(x["url"])
@@ -83,14 +86,24 @@ def call_gemini(prompt: str, key: str) -> str:
     headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
     models = [m for m in [get_key("GEMINI_MODEL")] if m] + DEFAULT_MODELS
     last_err = ""
+    start = time.time()
     for model in models:
+        if time.time() - start > 70:  # overall time limit: stop trying more models
+            break
         r = None
         for attempt in range(2):  # Google sometimes answers 503 "high demand": wait, retry once
-            r = requests.post(GEMINI_URL.format(model=model), headers=headers, json=body, timeout=90)
+            try:
+                r = requests.post(GEMINI_URL.format(model=model), headers=headers, json=body, timeout=40)
+            except requests.exceptions.RequestException:
+                r = None
+                last_err = "The request to Gemini timed out."
+                break
             if r.status_code in (500, 502, 503, 504) and attempt < 1:
-                time.sleep(4)
+                time.sleep(3)
                 continue
             break
+        if r is None:
+            continue
         if r.status_code == 200:
             cand = (r.json().get("candidates") or [{}])[0]
             return "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
@@ -152,11 +165,12 @@ Use UNVERIFIED when reliable sources neither confirm nor refute the claim."""
                   "evidence": [], "red_flags": []}
     result["sources"] = sources
     result["grounded"] = bool(sources)
-    if not sources:  # an answer from memory must not claim near-certainty
-        try:
-            result["confidence"] = min(int(result.get("confidence", 0)), 70)
-        except (TypeError, ValueError):
-            result["confidence"] = 0
+    # never claim certainty: 95 max with live sources, 70 max when answering from memory
+    cap = 95 if sources else 70
+    try:
+        result["confidence"] = min(int(result.get("confidence", 0)), cap)
+    except (TypeError, ValueError):
+        result["confidence"] = 0
     return result
 
 
