@@ -81,6 +81,21 @@ def web_search(claim: str) -> list:
 
 
 # ---------- step 2: Gemini judges the evidence ----------
+def call_groq(prompt: str, key: str) -> str:
+    """Backup AI provider (free tier) used only when Gemini is busy."""
+    model = get_key("GROQ_MODEL") or "llama-3.3-70b-versatile"
+    r = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json={"model": model, "temperature": 0.2,
+              "messages": [{"role": "user", "content": prompt}]},
+        timeout=40,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"Groq error {r.status_code}: {r.text[:200]}")
+    return r.json()["choices"][0]["message"]["content"]
+
+
 def call_gemini(prompt: str, key: str) -> str:
     body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.2}}
     headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
@@ -116,6 +131,12 @@ def call_gemini(prompt: str, key: str) -> str:
                 last_err = r.text[:300]
             continue
         raise RuntimeError(f"Gemini API error {r.status_code}: {r.text[:300]}")
+    gkey = get_key("GROQ_API_KEY")  # optional free backup provider
+    if gkey:
+        try:
+            return call_groq(prompt, gkey)
+        except Exception as e:
+            last_err = f"{last_err} | backup provider also failed: {str(e)[:200]}"
     if last_err:
         raise RuntimeError("Gemini is busy or its free limit is reached. "
                            f"Please try again in a minute. Google says: {last_err}")
