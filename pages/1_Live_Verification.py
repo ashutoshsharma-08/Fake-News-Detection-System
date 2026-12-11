@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 from datetime import date
 
 import requests
@@ -70,13 +71,19 @@ Use UNVERIFIED when reputable sources neither confirm nor refute the claim."""
                     "and lower your confidence for anything recent.)")
             req["contents"] = [{"parts": [{"text": prompt + note}]}]
         for model in models:
-            r = requests.post(GEMINI_URL.format(model=model), headers=headers, json=req, timeout=90)
+            r = None
+            for attempt in range(2):  # Google sometimes answers 503 "high demand": wait, retry once
+                r = requests.post(GEMINI_URL.format(model=model), headers=headers, json=req, timeout=90)
+                if r.status_code in (500, 502, 503, 504) and attempt < 1:
+                    time.sleep(4)
+                    continue
+                break
             if r.status_code == 200:
                 data, grounded = r.json(), use_search
                 break
             if r.status_code == 404:  # model name not available -> try the next one
                 continue
-            if r.status_code == 429:  # quota used up for this model -> try the next one
+            if r.status_code in (429, 500, 502, 503, 504):  # busy or quota used up -> try the next one
                 try:
                     last_429 = r.json()["error"]["message"][:300]
                 except Exception:
@@ -89,7 +96,8 @@ Use UNVERIFIED when reputable sources neither confirm nor refute the claim."""
             search_err = last_429
     if data is None:
         if last_429:
-            raise RuntimeError(f"Gemini free-tier limit reached. Google says: {last_429}")
+            raise RuntimeError(f"Gemini is busy or its free limit is reached. "
+                               f"Please try again in a minute. Google says: {last_429}")
         raise RuntimeError("No Gemini model was available for this API key.")
 
     cand = (data.get("candidates") or [{}])[0]
@@ -184,8 +192,9 @@ if st.button("🔍 Check News", type="primary", use_container_width=True):
             st.stop()
 
     if not result.get("grounded", True):
-        st.warning("Live web search quota is used up right now, so this answer comes from the AI's "
-                   "own knowledge and may be outdated. Treat it with caution.")
+        st.warning("Live web search is unavailable right now (Google is busy or the free limit is "
+                   "reached), so this answer comes from the AI's own knowledge and may be outdated. "
+                   "Try again in a minute for a live-search result.")
         if result.get("search_error"):
             st.caption(f"Google said: {result['search_error']}")
 
