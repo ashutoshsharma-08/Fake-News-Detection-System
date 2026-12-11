@@ -60,7 +60,7 @@ Use UNVERIFIED when reputable sources neither confirm nor refute the claim."""
     headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
 
     models = [m for m in [get_key("GEMINI_MODEL")] if m] + DEFAULT_MODELS
-    data, grounded, last_429 = None, True, ""
+    data, grounded, last_429, search_err = None, True, "", ""
     # First try WITH Google Search. If every model is out of quota, retry WITHOUT search.
     for use_search in (True, False):
         req = body
@@ -85,6 +85,8 @@ Use UNVERIFIED when reputable sources neither confirm nor refute the claim."""
             raise RuntimeError(f"Gemini API error {r.status_code}: {r.text[:300]}")
         if data is not None:
             break
+        if use_search:
+            search_err = last_429
     if data is None:
         if last_429:
             raise RuntimeError(f"Gemini free-tier limit reached. Google says: {last_429}")
@@ -111,6 +113,12 @@ Use UNVERIFIED when reputable sources neither confirm nor refute the claim."""
                   "evidence": [], "red_flags": []}
     result["sources"] = sources
     result["grounded"] = grounded
+    result["search_error"] = search_err
+    if not grounded:  # an answer from memory must not claim near-certainty
+        try:
+            result["confidence"] = min(int(result.get("confidence", 0)), 70)
+        except (TypeError, ValueError):
+            result["confidence"] = 0
     return result
 
 
@@ -178,6 +186,8 @@ if st.button("🔍 Check News", type="primary", use_container_width=True):
     if not result.get("grounded", True):
         st.warning("Live web search quota is used up right now, so this answer comes from the AI's "
                    "own knowledge and may be outdated. Treat it with caution.")
+        if result.get("search_error"):
+            st.caption(f"Google said: {result['search_error']}")
 
     verdict = str(result.get("verdict", "UNVERIFIED")).upper()
     label, box = VERDICT_STYLE.get(verdict, VERDICT_STYLE["UNVERIFIED"])
