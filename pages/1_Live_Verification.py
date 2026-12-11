@@ -60,19 +60,34 @@ Use UNVERIFIED when reputable sources neither confirm nor refute the claim."""
     headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
 
     models = [m for m in [get_key("GEMINI_MODEL")] if m] + DEFAULT_MODELS
-    data = None
-    for model in models:
-        r = requests.post(GEMINI_URL.format(model=model), headers=headers, json=body, timeout=90)
-        if r.status_code == 200:
-            data = r.json()
+    data, grounded, last_429 = None, True, ""
+    # First try WITH Google Search. If every model is out of quota, retry WITHOUT search.
+    for use_search in (True, False):
+        req = body
+        if not use_search:
+            req = {k: v for k, v in body.items() if k != "tools"}
+            note = ("\n\n(Web search is unavailable right now. Answer from your own knowledge, "
+                    "and lower your confidence for anything recent.)")
+            req["contents"] = [{"parts": [{"text": prompt + note}]}]
+        for model in models:
+            r = requests.post(GEMINI_URL.format(model=model), headers=headers, json=req, timeout=90)
+            if r.status_code == 200:
+                data, grounded = r.json(), use_search
+                break
+            if r.status_code == 404:  # model name not available -> try the next one
+                continue
+            if r.status_code == 429:  # quota used up for this model -> try the next one
+                try:
+                    last_429 = r.json()["error"]["message"][:300]
+                except Exception:
+                    last_429 = r.text[:300]
+                continue
+            raise RuntimeError(f"Gemini API error {r.status_code}: {r.text[:300]}")
+        if data is not None:
             break
-        if r.status_code == 404:  # model name not available -> try the next one
-            continue
-        if r.status_code == 429:
-            raise RuntimeError("The free daily/minute limit of the Gemini API has been reached. "
-                               "Please try again later.")
-        raise RuntimeError(f"Gemini API error {r.status_code}: {r.text[:300]}")
     if data is None:
+        if last_429:
+            raise RuntimeError(f"Gemini free-tier limit reached. Google says: {last_429}")
         raise RuntimeError("No Gemini model was available for this API key.")
 
     cand = (data.get("candidates") or [{}])[0]
@@ -95,6 +110,7 @@ Use UNVERIFIED when reputable sources neither confirm nor refute the claim."""
                   "summary": text.strip() or "The model returned no answer.",
                   "evidence": [], "red_flags": []}
     result["sources"] = sources
+    result["grounded"] = grounded
     return result
 
 
@@ -158,6 +174,10 @@ if st.button("🔍 Check News", type="primary", use_container_width=True):
         except Exception as e:
             st.error(str(e))
             st.stop()
+
+    if not result.get("grounded", True):
+        st.warning("Live web search quota is used up right now, so this answer comes from the AI's "
+                   "own knowledge and may be outdated. Treat it with caution.")
 
     verdict = str(result.get("verdict", "UNVERIFIED")).upper()
     label, box = VERDICT_STYLE.get(verdict, VERDICT_STYLE["UNVERIFIED"])
