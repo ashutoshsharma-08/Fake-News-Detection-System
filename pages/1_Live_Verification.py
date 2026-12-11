@@ -6,7 +6,12 @@ from datetime import date
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="Fake News Detector", page_icon="📰", layout="centered")
+st.set_page_config(page_title="Live Verification", page_icon="🌐", layout="centered")
+
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+# Tried in order; the first one that exists for your key is used.
+DEFAULT_MODELS = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"]
+MAX_CHECKS_PER_SESSION = 10
 
 
 # ---------- helpers ----------
@@ -19,25 +24,82 @@ def get_key(name: str) -> str:
     return os.environ.get(name, "")
 
 
-@st.cache_resource
-def load_local_model():
-    """Optional offline classifier trained with train_model.py"""
+def parse_json_block(text: str) -> dict:
+    text = re.sub(r"```(?:json)?", "", text)
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1:
+        raise ValueError("no json")
+    return json.loads(text[start:end + 1])
+
+
+def ai_verify(claim: str, key: str) -> dict:
+    """Gemini + Google Search grounding: checks the claim against live web results."""
+    prompt = f"""Today's date is {date.today().isoformat()}.
+You are a careful fact-checker. Use Google Search to verify the news claim below
+against reputable outlets, official sources and fact-checking organisations.
+Prefer several independent sources. Do not trust a single low-quality site.
+
+NEWS CLAIM:
+\"\"\"{claim}\"\"\"
+
+Reply with ONLY a JSON object (no markdown, no extra text) in this shape:
+{{
+  "verdict": "REAL" | "FAKE" | "MISLEADING" | "UNVERIFIED",
+  "confidence": <integer 0-100>,
+  "summary": "<2-4 sentence explanation in simple English>",
+  "evidence": ["<key finding 1>", "<key finding 2>"],
+  "red_flags": ["<sensational wording, no named source, etc. if any>"]
+}}
+Use UNVERIFIED when reputable sources neither confirm nor refute the claim."""
+
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "tools": [{"google_search": {}}],
+        "generationConfig": {"temperature": 0.2},
+    }
+    headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
+
+    models = [m for m in [get_key("GEMINI_MODEL")] if m] + DEFAULT_MODELS
+    data = None
+    for model in models:
+        r = requests.post(GEMINI_URL.format(model=model), headers=headers, json=body, timeout=90)
+        if r.status_code == 200:
+            data = r.json()
+            break
+        if r.status_code == 404:  # model name not available -> try the next one
+            continue
+        if r.status_code == 429:
+            raise RuntimeError("The free daily/minute limit of the Gemini API has been reached. "
+                               "Please try again later.")
+        raise RuntimeError(f"Gemini API error {r.status_code}: {r.text[:300]}")
+    if data is None:
+        raise RuntimeError("No Gemini model was available for this API key.")
+
+    cand = (data.get("candidates") or [{}])[0]
+    parts = cand.get("content", {}).get("parts", [])
+    text = "".join(p.get("text", "") for p in parts)
+
+    # real source links come from Google's grounding metadata, not from the model's text
+    sources, seen = [], set()
+    for ch in cand.get("groundingMetadata", {}).get("groundingChunks", []):
+        web = ch.get("web", {})
+        uri = web.get("uri")
+        if uri and uri not in seen:
+            seen.add(uri)
+            sources.append({"title": web.get("title") or uri, "url": uri})
+
     try:
-        import joblib
-        return joblib.load("model.joblib")
+        result = parse_json_block(text)
     except Exception:
-        return None
-
-
-def local_predict(model, text: str):
-    proba = model.predict_proba([text])[0]
-    classes = list(model.classes_)
-    real_p = proba[classes.index("REAL")]
-    return real_p
+        result = {"verdict": "UNVERIFIED", "confidence": 0,
+                  "summary": text.strip() or "The model returned no answer.",
+                  "evidence": [], "red_flags": []}
+    result["sources"] = sources
+    return result
 
 
 def google_fact_check(query: str, key: str):
-    """Searches published fact-checks (Snopes, PolitiFact, AFP, BOOM, etc.)"""
+    """Published fact-checks (Snopes, PolitiFact, AFP, BOOM ...). Free API."""
     try:
         r = requests.get(
             "https://factchecktools.googleapis.com/v1alpha1/claims:search",
@@ -46,49 +108,8 @@ def google_fact_check(query: str, key: str):
         )
         r.raise_for_status()
         return r.json().get("claims", [])
-    except Exception as e:
-        st.warning(f"Fact Check API error: {e}")
+    except Exception:
         return []
-
-
-def ai_verify(claim: str, key: str) -> dict:
-    """Uses Claude with live web search to verify the claim against current sources."""
-    import anthropic
-
-    client = anthropic.Anthropic(api_key=key)
-    prompt = f"""Today's date is {date.today().isoformat()}.
-You are a careful fact-checker. Verify the news claim below by searching the web
-for reporting from reputable outlets, official sources and fact-checking
-organisations. Prefer multiple independent sources. Do not trust a single
-low-quality site.
-
-NEWS CLAIM:
-\"\"\"{claim}\"\"\"
-
-Finish with ONLY a JSON object (no markdown) in this shape:
-{{
-  "verdict": "REAL" | "FAKE" | "MISLEADING" | "UNVERIFIED",
-  "confidence": <integer 0-100>,
-  "summary": "<2-4 sentence explanation>",
-  "evidence": [{{"point": "<finding>", "source_title": "<title>", "source_url": "<url>"}}],
-  "red_flags": ["<sensational language, no sources, etc. if any>"]
-}}
-Use UNVERIFIED when reputable sources neither confirm nor refute it."""
-
-    resp = client.messages.create(
-        model="claude-sonnet-5-5",
-        max_tokens=2000,
-        tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 6}],
-        messages=[{"role": "user", "content": prompt}],
-    )
-    text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        return {"verdict": "UNVERIFIED", "confidence": 0, "summary": text.strip(), "evidence": [], "red_flags": []}
-    try:
-        return json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return {"verdict": "UNVERIFIED", "confidence": 0, "summary": text.strip(), "evidence": [], "red_flags": []}
 
 
 VERDICT_STYLE = {
@@ -99,76 +120,83 @@ VERDICT_STYLE = {
 }
 
 # ---------- UI ----------
-st.title("📰 Fake News Detection System")
-st.caption("Paste any headline, claim or article from anywhere in the world and check whether it is real or fake.")
+st.title("🌐 Live News Verification")
+st.caption("Checks any headline or claim against live web sources and published fact-checks. "
+           "Works for news from anywhere in the world.")
+
+gemini_key = get_key("GEMINI_API_KEY")
+fc_key = get_key("GOOGLE_FACTCHECK_API_KEY")
 
 with st.sidebar:
     st.header("Settings")
-    anthropic_key = st.text_input("Anthropic API key", value=get_key("ANTHROPIC_API_KEY"), type="password",
-                                  help="Used for live web verification (main engine).")
-    fc_key = st.text_input("Google Fact Check API key (optional)", value=get_key("GOOGLE_FACTCHECK_API_KEY"),
-                           type="password", help="Adds published fact-checks from Snopes, AFP, BOOM, etc.")
-    st.markdown("---")
-    st.caption("No results are stored. Always double-check important news with official sources.")
+    if not gemini_key:
+        gemini_key = st.text_input("Gemini API key", type="password",
+                                   help="Free key from aistudio.google.com/apikey")
+    st.caption("Always double-check important news with official sources.")
 
-news = st.text_area("Enter the news headline or text", height=180,
-                    placeholder="e.g. 'NASA confirms Earth will experience 6 days of darkness in December'")
+news = st.text_area("Enter the news headline or text", height=160,
+                    placeholder="e.g. NASA confirms Earth will experience 6 days of darkness in December")
+
+if "checks" not in st.session_state:
+    st.session_state.checks = 0
 
 if st.button("🔍 Check News", type="primary", use_container_width=True):
     if len(news.strip()) < 15:
         st.warning("Please enter a longer news headline or text.")
         st.stop()
+    if not gemini_key:
+        st.info("Add a Gemini API key to enable live verification.")
+        st.stop()
+    if st.session_state.checks >= MAX_CHECKS_PER_SESSION:
+        st.warning("Check limit reached for this session. Please reload the page later.")
+        st.stop()
+    st.session_state.checks += 1
 
-    model = load_local_model()
+    with st.spinner("Searching the web and cross-checking sources..."):
+        try:
+            result = ai_verify(news.strip(), gemini_key)
+        except Exception as e:
+            st.error(str(e))
+            st.stop()
 
-    # 1) Live verification
-    if anthropic_key:
-        with st.spinner("Searching the web and cross-checking sources..."):
-            try:
-                result = ai_verify(news.strip(), anthropic_key)
-            except Exception as e:
-                st.error(f"Verification failed: {e}")
-                result = None
-        if result:
-            verdict = str(result.get("verdict", "UNVERIFIED")).upper()
-            label, box = VERDICT_STYLE.get(verdict, VERDICT_STYLE["UNVERIFIED"])
-            box(f"**{label}**  ·  Confidence: {result.get('confidence', 0)}%")
-            st.progress(min(max(int(result.get("confidence", 0)), 0), 100) / 100)
-            st.subheader("Why")
-            st.write(result.get("summary", ""))
+    verdict = str(result.get("verdict", "UNVERIFIED")).upper()
+    label, box = VERDICT_STYLE.get(verdict, VERDICT_STYLE["UNVERIFIED"])
+    try:
+        conf = max(0, min(100, int(result.get("confidence", 0))))
+    except (TypeError, ValueError):
+        conf = 0
+    box(f"**{label}**  ·  Confidence: {conf}%")
+    st.progress(conf / 100)
 
-            if result.get("evidence"):
-                st.subheader("Evidence")
-                for ev in result["evidence"]:
-                    url = ev.get("source_url", "")
-                    title = ev.get("source_title") or url
-                    link = f" — [{title}]({url})" if url else ""
-                    st.markdown(f"- {ev.get('point', '')}{link}")
+    st.subheader("Why")
+    st.write(result.get("summary", ""))
 
-            if result.get("red_flags"):
-                st.subheader("Red flags")
-                for rf in result["red_flags"]:
-                    st.markdown(f"- 🚩 {rf}")
-    else:
-        st.info("Add an Anthropic API key in the sidebar to enable live web verification for any news worldwide.")
+    if result.get("evidence"):
+        st.subheader("Key findings")
+        for ev in result["evidence"]:
+            st.markdown(f"- {ev}")
 
-    # 2) Published fact-checks
+    if result.get("red_flags"):
+        st.subheader("Red flags")
+        for rf in result["red_flags"]:
+            st.markdown(f"- 🚩 {rf}")
+
+    if result.get("sources"):
+        st.subheader("Sources searched")
+        for s in result["sources"][:8]:
+            st.markdown(f"- [{s['title']}]({s['url']})")
+
     if fc_key:
-        with st.spinner("Looking for published fact-checks..."):
-            claims = google_fact_check(news.strip(), fc_key)
+        claims = google_fact_check(news.strip(), fc_key)
         st.subheader("Published fact-checks")
-        if not claims:
-            st.caption("No matching fact-checks found.")
+        shown = False
         for c in claims:
             for rev in c.get("claimReview", []):
+                shown = True
                 pub = rev.get("publisher", {}).get("name", "Unknown")
                 st.markdown(f"- **{rev.get('textualRating', '?')}** — {pub}: "
                             f"[{rev.get('title', 'Read')}]({rev.get('url', '')})")
+        if not shown:
+            st.caption("No matching fact-checks found.")
 
-    # 3) Offline ML model (style-based signal)
-    if model is not None:
-        real_p = local_predict(model, news.strip())
-        st.subheader("Writing-style model (offline)")
-        st.progress(float(real_p))
-        st.caption(f"Resembles real news reporting: {real_p*100:.1f}%. "
-                   "This only judges writing style, not facts, so trust the web verification above first.")
+    st.caption("AI-generated verdict. It can be wrong, especially on very new or obscure stories.")
